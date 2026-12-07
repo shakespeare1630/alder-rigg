@@ -1,7 +1,7 @@
 # Image-to-Three.js reconstruction
 
-The newest supported model writes the draft and all rewrites through the competition witness for every prompt image.
-Renders are compared with the image round by round, and the final module is tilted to the photo's camera height.
+Drafts and full rewrites come from the newest supported model at its highest effort, followed by patch rounds on the same
+model; replies are capped so they finish in time, and the final module is tilted to the photo's camera height.
 When the photo shows a low object from above, the chosen module is pitched toward the camera before it is handed back
 (renders only, no model calls; `miner404/tilt.py`).
 
