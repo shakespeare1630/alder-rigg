@@ -40,14 +40,53 @@ Steps (pitch):
    mean area growth of at most x1.25. A pitch outside the gates of steps 3 and 5 (gain under 3/100, or area over x1.20)
    is then dropped when the module is long and thin: min(width, depth) < 1/4 x max(width, depth) from the far-camera
    masks of step 4. Steps 1-6 read their renders through one cache, so step 6 repeats no render of steps 2-5.
+7. Level photo, only on a pitch of the second chance (3b) or of step 6: the pitch is dropped when the module is long and
+   low and the photo shows it level, that is when the module's mask at elevation 0 (step 2) has a box less than 1/2 as
+   high as wide, and the photo mask (step 1) has a box less than 106/100 times as high for its width as that module
+   mask. A camera raised even a few degrees over a long low object shows its top and adds that much height to its
+   outline; a level side view does not, and a pitch there would only turn the module away from the photo. Step 7 adds
+   no render.
+8. Photo-fit fallback, only where steps 1-7 end with the module unpitched after a decision (never after a rejected
+   render or an error, never without a bake line, never after a step-7 drop, whose test step 8 would repeat); every
+   decision of steps 1-7 stays exactly as it is, and step 8 only ever turns an unpitched module. A second fit, on its
+   own photo mask:
+   - Photo mask: the photo box-resized to a 512-px long side (each side at least 64 px). Per channel a quadratic
+     background (terms 1, u, v, u^2, v^2, uv with u = 2x - width, v = 2y - height) solved exactly on a 12-px edge band
+     in four robust rounds, each keeping the band pixels whose worst-channel error is at most max(4, 3 x the median
+     error of the pixels kept so far); noise = the median error of the last kept set. A pixel may be ground when its
+     worst-channel distance from that background is at most max(5, 5 x noise), or when it reads as a soft shadow:
+     darker than the background (mean of the channels) but above 35/100 of it, with its colour offsets from the mean
+     within 8 of the background's. Edges: the largest channel change between the two neighbours across and down,
+     halved, on the photo blurred with a 0.8-px Gaussian; edge = max(3, 4 x max(noise, 1)); pixels at 2.5 x edge or
+     more, grown by one pixel (3 x 3), are walls. Ground = the 4-connected parts of ground-like pixels under the edge
+     level and off the walls that reach the border, grown by one pixel into ground-like pixels under 2.5 x edge. The
+     object is the rest, closed (3 x 3 grow, then shrink), keeping its 4-connected parts of at least 1/25 of the
+     largest. No mask below 400 pixels or on more than 15% of the 6-px rim.
+   - Module: the white-background fit render of step 2 (a pixel with a channel under OBJECT_LEVEL is the object).
+   - Frames: 128 x 128 nearest samples centred on the mask's centroid, spaced so that the mask fills 18% of the frame;
+     dark = the samples whose channel sum is under the median channel sum of the sampled mask.
+   - Score = IoU of the silhouettes + 1/2 IoU of the dark samples, rounded to 4 decimals. The best elevation (ties to
+     the lower) must be 10 or more, its silhouette IoU at least 1/2 and its score at least 3/100 above elevation 0 (the
+     difference rounded to 4 decimals); pitch from the table of step 3.
+   - Level photo: the test of step 7 on the photo mask of step 1 and the elevation-0 module mask of step 2; when it
+     holds, step 8 does not pitch.
+   - Low, on the precise box: one probe render of the module with one block where the pitch statement would go. The
+     block measures the precise box (every vertex) of the object as it stands there and puts a black unit cube in its
+     place when height <= FB_LOW x max(width, depth), else a black slab a quarter as high; the pitch is made only when
+     the probe shows the cube (box at least half as high as wide). The shipped module carries the plain pitch statement.
 
-At most 5 renders (6 when step 5 drops a second-chance pitch and step 6 pitches by another angle), never a model call;
-the second chance and its guards add no render (they reuse those of steps 2, 4 and 5), and step 6 renders only what
-steps 4 and 5 did not. Every number that decides is an exact integer or fraction (numpy integer arrays, Python ints,
-fractions.Fraction; photo.py's SLANT check is exact too), so every machine reaches the same decision from the same photo
-and render bytes and a replay repeats it. A rejected render (pipeline.PatientRenderer's verdicts: renderer rejection, render timeout, render cap)
-or any failure of this module's own code returns the module as it was; transport failures that a replay would not see
-(RenderUnavailable, WitnessError, ExchangePending) propagate exactly as from every other render of the pipeline.
+At most 6 renders (7 only after the one 6-render case of steps 1-7), never a model call: steps 1-7 make at most 5 (6
+when step 5 drops a second-chance pitch and step 6 pitches by another angle); the second chance and its guards add no
+render (they reuse those of steps 2, 4 and 5), step 6 renders only what steps 4 and 5 did not, and step 8 renders only
+the fit renders that steps 1-7 did not make and its probe (at most 3 when steps 1-7 made none, else at most 1).
+Every number that decides in steps 1-7 is an exact integer or fraction (numpy integer arrays, Python ints,
+fractions.Fraction; photo.py's SLANT check is exact too); step 8's fit uses IEEE double arithmetic in a fixed order and
+Pillow's box resize, Gaussian blur and 3 x 3 rank filters (numpy and Pillow are pinned in requirements.txt), and its low
+test is read from a render. So every machine reaches the same decision from the same photo and render bytes and a
+replay repeats it. A rejected render (pipeline.PatientRenderer's verdicts: renderer rejection, render timeout,
+render cap) or any failure of this module's own code returns the module as it was; transport failures that a replay
+would not see (RenderUnavailable, WitnessError, ExchangePending) propagate exactly as from every other render of the
+pipeline.
 """
 from __future__ import annotations
 
@@ -58,7 +97,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
 from .photo import slanted_long_object
@@ -106,6 +145,42 @@ LOOSE_THIN = Fraction(1, 4)  # a step-6 pitch with gain under GAIN_MIN or area o
 # the outcomes of steps 1-5 after which step 6 runs: the module is kept unpitched and its fit was scored
 UNPITCHED_AFTER_FIT = ("kept: rule does not fire", "kept: long thin (photo slant)", "kept: not low",
                        "kept: long thin (width:depth)", "kept: empty front view", "kept: area cap", "kept: edge-on")
+# level photo (step 7): a pitch of the second chance or of step 6 is dropped when the module's elevation-0 mask box is
+# under LEVEL_LONG as high as wide and the photo mask box is under LEVEL_TALLER times as high for its width as that box
+# (either None: no check)
+LEVEL_LONG = None  # level-photo test off (None): every fitted pitch stands
+LEVEL_TALLER = None
+# photo-fit fallback (step 8): runs only where steps 1-7 end with the module unpitched after a decision; False gives
+# steps 1-7 exactly. Its fit numbers are IEEE doubles, used in the order the docstring gives.
+FALLBACK = True
+FB_LOW = Fraction(13, 20)  # low on the precise box: height <= FB_LOW x max(width, depth), read by the probe render
+FB_SIDE = 512  # long side (px) of the photo for the fallback's mask
+FB_MIN_SIDE = 64  # each side at least this
+FB_BAND = 12  # edge band (px at FB_SIDE) the background is fitted on
+FB_ROUNDS = 4  # robust background rounds
+FB_KEEP_FLOOR = 4.0  # a band pixel stays while its worst-channel error is <= max(FB_KEEP_FLOOR, FB_KEEP_TIMES x median)
+FB_KEEP_TIMES = 3.0
+FB_NEAR_FLOOR = 5.0  # ground-like: worst-channel distance <= max(FB_NEAR_FLOOR, FB_NEAR_TIMES x noise)
+FB_NEAR_TIMES = 5.0
+FB_SHADE_FLOOR = 0.35  # soft shadow: darker than the background but above FB_SHADE_FLOOR of it ...
+FB_SHADE_TINT = 8.0  # ... with its colour offsets within FB_SHADE_TINT of the background's
+FB_BLUR = 0.8  # Gaussian radius (px) before the edge read
+FB_EDGE_FLOOR = 3.0  # edge = max(FB_EDGE_FLOOR, FB_EDGE_TIMES x max(noise, 1))
+FB_EDGE_TIMES = 4.0
+FB_WALL = 2.5  # walls: edge read >= FB_WALL x edge (then grown by one pixel)
+FB_PART = 25  # object parts of at least 1/FB_PART of the largest are kept
+FB_RIM = 6  # rim (px) of the mask check
+FB_MAX_RIM = 0.15  # no mask when it covers more than this share of the rim
+FB_MIN_PIXELS = 400  # no mask below this many pixels
+FB_SHARE = 0.18  # the mask fills this share of the FRAME x FRAME frame
+FB_FRAME_MIN = 30  # a smaller silhouette has no frame (score 0)
+FB_DARK = 0.5  # weight of the dark IoU in the score
+FB_DIGITS = 4  # scores and the gain are rounded to this many decimals
+FB_FIT_MIN = 0.5  # silhouette IoU at the best elevation
+FB_GAIN_MIN = 0.03  # best score over the score at elevation 0
+FB_PROBE = RenderOptions(thetas=(0.0,), phis=(0.0,), img_size=WORK, gap=0, bg_color="ffffff", lighting="neutral")
+# the outcomes of steps 1-7 after which step 8 does not run (no place for the pitch; a level-photo drop)
+FB_SKIP = ("kept: no bake line", "kept: level photo")
 
 FIT_WHITE = RenderOptions(thetas=(0.0,) * len(ELEVATIONS), phis=tuple(-float(e) for e in ELEVATIONS), img_size=WORK,
                           gap=0, bg_color="ffffff", lighting="neutral")
@@ -537,7 +612,7 @@ def pitch(render: Render, image: bytes, source: str, front: bytes, front_options
     transport failures in PASS_THROUGH. `info` (optional) receives what was measured and why."""
     info = {} if info is None else info
     try:
-        return _stacked(render, image, source, front, front_options, info)
+        return _with_fallback(render, image, source, front, front_options, info)
     except PASS_THROUGH:
         raise
     except RenderRejected as rejection:
@@ -653,10 +728,11 @@ def _pitch(render: Render, image: bytes, source: str, front: bytes, front_option
     return turned
 
 
-# ---------------------------------------------------------------- looser fit (step 6)
+# ---------------------------------------------------------------- looser fit (step 6) and level photo (step 7)
 def _stacked(render: Render, image: bytes, source: str, front: bytes, front_options: RenderOptions, info: dict) -> str:
-    """Steps 1-5 (_pitch), then step 6 when they keep the module unpitched after scoring the fit; both read their
-    renders through one cache, so step 6 repeats no render of steps 2-5. What step 6 measured goes to info["looser"]."""
+    """Steps 1-5 (_pitch), then step 6 when they keep the module unpitched after scoring the fit, and step 7 on a pitch
+    of the second chance or of step 6; all read their renders through one cache, so step 6 repeats no render of steps
+    2-5 and step 7 adds none. What steps 6 and 7 measured goes to info["looser"] and info["level"]."""
     made: dict[tuple[str, RenderOptions], bytes] = {}
 
     def once(text: str, options: RenderOptions) -> bytes:
@@ -665,14 +741,52 @@ def _stacked(render: Render, image: bytes, source: str, front: bytes, front_opti
         return made[text, options]
 
     shipped = _pitch(once, image, source, front, front_options, info)
-    if not (LOOSE_FIT and PHOTO_FIT) or shipped != source or info.get("outcome") not in UNPITCHED_AFTER_FIT:
+    if shipped != source:
+        if info.get("via") == "second chance" and _level(once, image, source, info):
+            info["outcome"] = "kept: level photo"  # a step-6 pitch would meet the same check: it does not run
+            return source
+        return shipped
+    if not (LOOSE_FIT and PHOTO_FIT) or info.get("outcome") not in UNPITCHED_AFTER_FIT:
         return shipped
     looser = info["looser"] = {}
     shipped = _looser(once, source, front, front_options, info["scores"], looser)
     info["renders"] = len(made)
     if shipped != source:
+        if _level(once, image, source, info):
+            looser["outcome"] = "kept: level photo"
+            return source
         info.update(outcome="pitched", pitch=looser["pitch"], via="looser fit")
     return shipped
+
+
+def level_photo(photo: np.ndarray, flat: np.ndarray) -> tuple[bool | None, list[tuple[int, int]]]:
+    """Step 7 on the photo mask and the module's mask at elevation 0: (whether the photo shows the long low module
+    level, [(height, width) of the photo mask box, of the module mask box]); None for an empty mask. Exact integers."""
+    boxes = []
+    for m in (photo, flat):
+        ys, xs = np.nonzero(m)
+        if ys.size == 0:
+            return None, boxes
+        boxes.append((int(ys.max() - ys.min()) + 1, int(xs.max() - xs.min()) + 1))
+    (hp, wp), (h0, w0) = boxes
+    long_low = h0 * LEVEL_LONG.denominator < LEVEL_LONG.numerator * w0
+    not_taller = hp * w0 * LEVEL_TALLER.denominator < LEVEL_TALLER.numerator * h0 * wp
+    return long_low and not_taller, boxes
+
+
+def _level(render: Render, image: bytes, source: str, info: dict) -> bool:
+    """Step 7: whether a pitch of the second chance or of step 6 is dropped (False when LEVEL_LONG or LEVEL_TALLER is
+    None); the photo mask of step 1 and the elevation-0 mask of step 2 again (the same bytes give the same masks; the
+    fit renders come from the cache). What it measured goes to info["level"]."""
+    if LEVEL_LONG is None or LEVEL_TALLER is None:
+        return False
+    photo = photo_mask(image)
+    white, black = render(source, FIT_WHITE), render(source, FIT_BLACK)
+    flat = coverage(tiles(white, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)],
+                    tiles(black, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)])[0]
+    level, boxes = level_photo(photo.mask, flat) if photo.mask is not None else (None, [])
+    info["level"] = {"level": level, "boxes": boxes}
+    return bool(level)
 
 
 def _size_masks(render: Render, source: str) -> list[np.ndarray]:
@@ -727,3 +841,302 @@ def _looser(render: Render, source: str, front: bytes, front_options: RenderOpti
             return source
     info["outcome"] = "pitched"
     return turned
+
+
+# ---------------------------------------------------------------- photo-fit fallback (step 8)
+def _with_fallback(render: Render, image: bytes, source: str, front: bytes, front_options: RenderOptions,
+                   info: dict) -> str:
+    """Steps 1-7 (_stacked), then step 8 where they end with the module unpitched after a decision. One render cache
+    under both, so step 8 repeats no render of steps 2-7 (and steps 1-7 call the renderer exactly as without step 8).
+    What step 8 measured goes to info["fallback"]; a step-8 pitch also sets outcome, pitch and via in info."""
+    made: dict[tuple[str, RenderOptions], bytes] = {}
+
+    def once(text: str, options: RenderOptions) -> bytes:
+        if (text, options) not in made:
+            made[text, options] = render(text, options)
+        return made[text, options]
+
+    shipped = _stacked(once, image, source, front, front_options, info)
+    if (shipped != source or not (FALLBACK and PHOTO_FIT) or info.get("outcome") in FB_SKIP
+            or (info.get("looser") or {}).get("outcome") == "kept: level photo"):
+        return shipped
+    fallback = info["fallback"] = {}
+    before = len(made)
+    try:
+        turned = _fallback(once, image, source, fallback)
+    except PASS_THROUGH:
+        raise
+    except RenderRejected as rejection:
+        fallback["outcome"] = "kept: render rejected"
+        fallback["rejection"] = str(rejection)[:300]
+        turned = source
+    except Exception as error:  # noqa: BLE001  step 8 only ever turns the module; it must never cost one
+        fallback["outcome"] = f"kept: {type(error).__name__}"
+        fallback["error"] = str(error)[:300]
+        turned = source
+    fallback["renders"] = len(made) - before
+    if turned != source:
+        info.update(outcome="pitched", pitch=fallback["pitch"], via="photo-fit fallback")
+    return turned
+
+
+def _fb_ring(h: int, w: int, width: int) -> np.ndarray:
+    ring = np.zeros((h, w), bool)
+    ring[:width, :] = ring[h - width:, :] = True
+    ring[:, :width] = ring[:, w - width:] = True
+    return ring
+
+
+def _fb_rank(mask: np.ndarray, grow: bool) -> np.ndarray:
+    """3 x 3 maximum (grow) or minimum (shrink) of a boolean mask: Pillow's rank filters on a 0/255 image."""
+    picture = Image.fromarray(np.where(mask, 255, 0).astype(np.uint8))
+    return np.asarray(picture.filter(ImageFilter.MaxFilter(3) if grow else ImageFilter.MinFilter(3))) > 127
+
+
+def _fb_parts(mask: np.ndarray) -> tuple[np.ndarray, list[int]]:
+    """4-connected parts of a boolean mask: (labels, 0 = off; sizes, index 0 unused). Row runs of set pixels, joined to
+    the runs of the row above that share a column with them (disjoint sets)."""
+    h, w = mask.shape
+    parent: list[int] = []
+    run_row: list[int] = []
+    run_from: list[int] = []
+    run_to: list[int] = []
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    above: list[int] = []
+    for y in range(h):
+        line = mask[y]
+        if not line.any():
+            above = []
+            continue
+        cuts = np.flatnonzero(np.diff(np.concatenate(([0], line.astype(np.int8), [0]))))
+        here: list[int] = []
+        first = 0
+        for start, end in zip(cuts[0::2].tolist(), cuts[1::2].tolist(), strict=True):
+            run = len(parent)
+            parent.append(run)
+            run_row.append(y)
+            run_from.append(start)
+            run_to.append(end)
+            while first < len(above) and run_to[above[first]] <= start:
+                first += 1
+            k = first
+            while k < len(above) and run_from[above[k]] < end:
+                a, b = root(run), root(above[k])
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
+                k += 1
+            here.append(run)
+        above = here
+    labels = np.zeros((h, w), np.int64)
+    sizes = [0]
+    number: dict[int, int] = {}
+    for run in range(len(parent)):
+        top = root(run)
+        if top not in number:
+            number[top] = len(sizes)
+            sizes.append(0)
+        part = number[top]
+        labels[run_row[run], run_from[run]:run_to[run]] = part
+        sizes[part] += run_to[run] - run_from[run]
+    return labels, sizes
+
+
+def _fb_background(rgb: np.ndarray) -> tuple[np.ndarray, float]:
+    """(background h x w x 3 as doubles, noise): the robust quadratic of step 8 on the edge band; each round's weights
+    are the exact least-squares solution (_solve), then doubles."""
+    h, w = rgb.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.int64)
+    u, v = 2 * xx - w, 2 * yy - h
+    terms = (np.ones_like(u), u, v, u * u, v * v, u * v)
+    band = _fb_ring(h, w, FB_BAND)
+    columns = [term[band] for term in terms]
+    values = rgb[band].astype(np.int64)
+    keep = np.ones(len(values), bool)
+    err = np.zeros(len(values))
+    plane = np.zeros(rgb.shape, float)
+    for _ in range(FB_ROUNDS):
+        kept = [column[keep] for column in columns]
+        normal = [[int((p * q).sum()) for q in kept] for p in kept]
+        solved = _solve(normal, [[int((p * values[keep, c]).sum()) for p in kept] for c in range(3)])
+        for c in range(3):
+            weights = [0.0] * len(terms) if solved is None else [float(x) for x in solved[c]]
+            surface = np.zeros((h, w))
+            for weight, term in zip(weights, terms, strict=True):
+                surface = surface + weight * term
+            plane[..., c] = surface
+        err = np.abs(plane[band] - values).max(axis=1)
+        keep = err <= max(FB_KEEP_FLOOR, FB_KEEP_TIMES * float(np.median(err[keep])))
+    return plane, float(np.median(err[keep]))
+
+
+def fallback_mask(image: bytes) -> tuple[np.ndarray | None, np.ndarray | None, dict]:
+    """Step 8's photo mask: (mask or None, the 512-px photo as int64 RGB, diagnostics with the reason)."""
+    with Image.open(io.BytesIO(image)) as opened:
+        if opened.width * opened.height > MAX_PHOTO_PIXELS:
+            return None, None, {"reason": "photo size"}
+        photo = opened.convert("RGB")
+    scale = FB_SIDE / max(photo.size)
+    size = (max(FB_MIN_SIDE, round(photo.width * scale)), max(FB_MIN_SIDE, round(photo.height * scale)))
+    rgb = np.asarray(photo.resize(size, Image.Resampling.BOX)).astype(np.int64)
+    h, w = rgb.shape[:2]
+    plane, noise = _fb_background(rgb)
+    diff = np.abs(rgb - plane).max(axis=-1)
+    light = rgb.sum(axis=-1) / 3
+    base = plane.sum(axis=-1) / 3
+    tint = np.abs((rgb - light[..., None]) - (plane - base[..., None])).max(axis=-1)
+    soft = np.asarray(Image.fromarray(rgb.astype(np.uint8)).filter(ImageFilter.GaussianBlur(FB_BLUR))).astype(np.int32)
+    across = np.zeros((h, w), np.int32)
+    down = np.zeros((h, w), np.int32)
+    across[:, 1:-1] = np.abs(soft[:, 2:] - soft[:, :-2]).max(axis=-1)
+    down[1:-1, :] = np.abs(soft[2:, :] - soft[:-2, :]).max(axis=-1)
+    change = np.maximum(across, down) / 2
+    edge = max(FB_EDGE_FLOOR, FB_EDGE_TIMES * max(noise, 1.0))
+    near = diff <= max(FB_NEAR_FLOOR, FB_NEAR_TIMES * noise)
+    shade = (light < base) & (light > FB_SHADE_FLOOR * base) & (tint <= FB_SHADE_TINT)
+    groundlike = near | shade
+    walls = _fb_rank(change >= FB_WALL * edge, True)
+    labels, _ = _fb_parts((change < edge) & groundlike & ~walls)
+    touching = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    ground = np.isin(labels, touching[touching > 0])
+    ground = (_fb_rank(ground, True) & groundlike & (change < FB_WALL * edge)) | ground
+    labels, sizes = _fb_parts(_fb_rank(_fb_rank(~ground, True), False))
+    diag = {"size": [w, h], "noise": round(noise, 4), "edge": round(edge, 4)}
+    if len(sizes) <= 1:
+        diag["reason"] = "no object part"
+        return None, rgb, diag
+    big = max(sizes[1:])
+    kept = [i for i in range(1, len(sizes)) if FB_PART * sizes[i] >= big]
+    mask = np.isin(labels, kept)
+    rim = float(mask[_fb_ring(h, w, FB_RIM)].mean())
+    count = int(mask.sum())
+    diag.update(parts=len(kept), area=round(count / mask.size, 5), rim=round(rim, 5))
+    if count < FB_MIN_PIXELS or rim > FB_MAX_RIM:
+        diag["reason"] = "small mask" if count < FB_MIN_PIXELS else "mask on the rim"
+        return None, rgb, diag
+    diag["reason"] = "ok"
+    return mask, rgb, diag
+
+
+def fallback_frame(rgb: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Step 8's frame of a mask on its int64 RGB image: (silhouette, dark samples) or None under FB_FRAME_MIN pixels."""
+    n = int(mask.sum())
+    if n < FB_FRAME_MIN:
+        return None
+    ys, xs = np.nonzero(mask)
+    cx, cy = int(xs.sum()) / n, int(ys.sum()) / n
+    step = float(np.sqrt(n / (FB_SHARE * FRAME * FRAME)))
+    offsets = (np.arange(FRAME) + 0.5 - FRAME / 2) * step
+    cols = np.floor(cx + 0.5 + offsets).astype(int)
+    rows = np.floor(cy + 0.5 + offsets).astype(int)
+    inside = ((cols >= 0) & (cols < mask.shape[1]))[None, :] & ((rows >= 0) & (rows < mask.shape[0]))[:, None]
+    at_row = np.clip(rows, 0, mask.shape[0] - 1)[:, None]
+    at_col = np.clip(cols, 0, mask.shape[1] - 1)[None, :]
+    sil = mask[at_row, at_col] & inside
+    sums = rgb[at_row, at_col].sum(axis=-1)
+    dark = sil & (sums < np.median(sums[sil])) if sil.any() else sil
+    return sil, dark
+
+
+def _fb_iou(a: np.ndarray, b: np.ndarray) -> float:
+    either = int((a | b).sum())
+    return int((a & b).sum()) / either if either else 0.0
+
+
+def fallback_fit(goal: tuple[np.ndarray, np.ndarray], white: bytes) -> dict:
+    """Step 8's fit of the photo frame `goal` to the module's white-background fit render: scores, silhouette IoUs, the
+    best elevation, its fit, the gain and whether it fires."""
+    scores, fits = {}, {}
+    for elevation, view in zip(ELEVATIONS, tiles(white, len(ELEVATIONS), WORK, 0), strict=True):
+        view = view.astype(np.int64)
+        framed = fallback_frame(view, (view < OBJECT_LEVEL).any(axis=-1))
+        fit = _fb_iou(framed[0], goal[0]) if framed is not None else 0.0
+        inner = _fb_iou(framed[1], goal[1]) if framed is not None else 0.0
+        scores[elevation] = round(fit + FB_DARK * inner, FB_DIGITS)
+        fits[elevation] = fit
+    best = max(ELEVATIONS, key=lambda e: (scores[e], -e))  # ties go to the lower elevation
+    gain = round(scores[best] - scores[0], FB_DIGITS)
+    fires = best >= MIN_ELEVATION and best in PITCH and fits[best] >= FB_FIT_MIN and gain >= FB_GAIN_MIN
+    return {"scores": scores, "fits": fits, "best": best, "fit": fits[best], "gain": gain, "fires": bool(fires)}
+
+
+def _probe_block() -> str:
+    return ("  {\n"
+            "    const measured = new THREE.Box3().setFromObject(root, true);\n"
+            "    const span = measured.getSize(new THREE.Vector3());\n"
+            f"    const low = span.y <= {FB_LOW.numerator} / {FB_LOW.denominator} * Math.max(span.x, span.z);\n"
+            "    root.clear();\n"
+            "    root.add(new THREE.Mesh(new THREE.BoxGeometry(1, low ? 1 : 1 / 4, 1),\n"
+            "      new THREE.MeshBasicMaterial({ color: 0x000000 })));\n"
+            "  }\n")
+
+
+def low_probe_source(source: str) -> str | None:
+    """The module with step 8's probe block where the pitch statement would go (pitched_source's place), or None."""
+    head = source.rfind(GENERATE)
+    if head < 0:
+        return None
+    tail = source[head:]
+    if tail.count(ANCHOR) != 1:
+        return None
+    at = head + tail.index(ANCHOR)
+    return source[:at] + _probe_block() + source[at:]
+
+
+def probe_low(png: bytes) -> bool | None:
+    """The probe render read: True for the cube (low), False for the slab, None when it shows nothing."""
+    ys, xs = np.nonzero((tiles(png, 1, WORK, 0)[0] < OBJECT_LEVEL).any(axis=2))
+    if ys.size == 0:
+        return None
+    return 2 * (int(ys.max() - ys.min()) + 1) > int(xs.max() - xs.min()) + 1
+
+
+def _fallback(render: Render, image: bytes, source: str, info: dict) -> str:
+    """Step 8 on the module that steps 1-7 keep unpitched: `source` pitched when the fallback fit fires, the level-photo
+    test does not hold and the probe reads low; else `source` unchanged. What it measured goes to info."""
+    mask, rgb, diag = fallback_mask(image)
+    info["photo"] = diag
+    if mask is None:
+        info["outcome"] = "kept: no photo mask (" + diag["reason"] + ")"
+        return source
+    goal = fallback_frame(rgb, mask)
+    if goal is None:
+        info["outcome"] = "kept: no photo frame"
+        return source
+    white = render(source, FIT_WHITE)
+    fit = fallback_fit(goal, white)
+    info.update(fit)
+    if not fit["fires"]:
+        info["outcome"] = "kept: rule does not fire"
+        return source
+    degrees = PITCH[fit["best"]]
+    info["pitch"] = degrees
+    if LEVEL_LONG is not None and LEVEL_TALLER is not None:
+        ours = photo_mask(image)  # step 1's mask, as step 7 reads it
+        if ours.mask is not None:
+            black = render(source, FIT_BLACK)
+            flat = coverage(tiles(white, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)],
+                            tiles(black, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)])[0]
+            level, boxes = level_photo(ours.mask, flat)
+            info["level"] = {"level": level, "boxes": boxes}
+            if level:
+                info["outcome"] = "kept: level photo"
+                return source
+    probe = low_probe_source(source)
+    if probe is None:
+        info["outcome"] = "kept: no bake line"
+        return source
+    low = info["probe_low"] = probe_low(render(probe, FB_PROBE))
+    if low is None:
+        info["outcome"] = "kept: probe shows nothing"
+        return source
+    if not low:
+        info["outcome"] = "kept: not low (precise box)"
+        return source
+    info["outcome"] = "pitched"
+    return pitched_source(source, degrees)
