@@ -40,12 +40,6 @@ Steps (pitch):
    mean area growth of at most x1.25. A pitch outside the gates of steps 3 and 5 (gain under 3/100, or area over x1.20)
    is then dropped when the module is long and thin: min(width, depth) < 1/4 x max(width, depth) from the far-camera
    masks of step 4. Steps 1-6 read their renders through one cache, so step 6 repeats no render of steps 2-5.
-7. Level photo, only on a pitch of the second chance (3b) or of step 6: the pitch is dropped when the module is long and
-   low and the photo shows it level, that is when the module's mask at elevation 0 (step 2) has a box less than 1/2 as
-   high as wide, and the photo mask (step 1) has a box less than 106/100 times as high for its width as that module
-   mask. A camera raised even a few degrees over a long low object shows its top and adds that much height to its
-   outline; a level side view does not, and a pitch there would only turn the module away from the photo. Step 7 adds
-   no render.
 
 At most 5 renders (6 when step 5 drops a second-chance pitch and step 6 pitches by another angle), never a model call;
 the second chance and its guards add no render (they reuse those of steps 2, 4 and 5), and step 6 renders only what
@@ -112,11 +106,6 @@ LOOSE_THIN = Fraction(1, 4)  # a step-6 pitch with gain under GAIN_MIN or area o
 # the outcomes of steps 1-5 after which step 6 runs: the module is kept unpitched and its fit was scored
 UNPITCHED_AFTER_FIT = ("kept: rule does not fire", "kept: long thin (photo slant)", "kept: not low",
                        "kept: long thin (width:depth)", "kept: empty front view", "kept: area cap", "kept: edge-on")
-# level photo (step 7): a pitch of the second chance or of step 6 is dropped when the module's elevation-0 mask box is
-# under LEVEL_LONG as high as wide and the photo mask box is under LEVEL_TALLER times as high for its width as that box
-# (either None: no check)
-LEVEL_LONG = Fraction(1, 2)
-LEVEL_TALLER = Fraction(106, 100)
 
 FIT_WHITE = RenderOptions(thetas=(0.0,) * len(ELEVATIONS), phis=tuple(-float(e) for e in ELEVATIONS), img_size=WORK,
                           gap=0, bg_color="ffffff", lighting="neutral")
@@ -664,11 +653,10 @@ def _pitch(render: Render, image: bytes, source: str, front: bytes, front_option
     return turned
 
 
-# ---------------------------------------------------------------- looser fit (step 6) and level photo (step 7)
+# ---------------------------------------------------------------- looser fit (step 6)
 def _stacked(render: Render, image: bytes, source: str, front: bytes, front_options: RenderOptions, info: dict) -> str:
-    """Steps 1-5 (_pitch), then step 6 when they keep the module unpitched after scoring the fit, and step 7 on a pitch
-    of the second chance or of step 6; all read their renders through one cache, so step 6 repeats no render of steps
-    2-5 and step 7 adds none. What steps 6 and 7 measured goes to info["looser"] and info["level"]."""
+    """Steps 1-5 (_pitch), then step 6 when they keep the module unpitched after scoring the fit; both read their
+    renders through one cache, so step 6 repeats no render of steps 2-5. What step 6 measured goes to info["looser"]."""
     made: dict[tuple[str, RenderOptions], bytes] = {}
 
     def once(text: str, options: RenderOptions) -> bytes:
@@ -677,52 +665,14 @@ def _stacked(render: Render, image: bytes, source: str, front: bytes, front_opti
         return made[text, options]
 
     shipped = _pitch(once, image, source, front, front_options, info)
-    if shipped != source:
-        if info.get("via") == "second chance" and _level(once, image, source, info):
-            info["outcome"] = "kept: level photo"  # a step-6 pitch would meet the same check: it does not run
-            return source
-        return shipped
-    if not (LOOSE_FIT and PHOTO_FIT) or info.get("outcome") not in UNPITCHED_AFTER_FIT:
+    if not (LOOSE_FIT and PHOTO_FIT) or shipped != source or info.get("outcome") not in UNPITCHED_AFTER_FIT:
         return shipped
     looser = info["looser"] = {}
     shipped = _looser(once, source, front, front_options, info["scores"], looser)
     info["renders"] = len(made)
     if shipped != source:
-        if _level(once, image, source, info):
-            looser["outcome"] = "kept: level photo"
-            return source
         info.update(outcome="pitched", pitch=looser["pitch"], via="looser fit")
     return shipped
-
-
-def level_photo(photo: np.ndarray, flat: np.ndarray) -> tuple[bool | None, list[tuple[int, int]]]:
-    """Step 7 on the photo mask and the module's mask at elevation 0: (whether the photo shows the long low module
-    level, [(height, width) of the photo mask box, of the module mask box]); None for an empty mask. Exact integers."""
-    boxes = []
-    for m in (photo, flat):
-        ys, xs = np.nonzero(m)
-        if ys.size == 0:
-            return None, boxes
-        boxes.append((int(ys.max() - ys.min()) + 1, int(xs.max() - xs.min()) + 1))
-    (hp, wp), (h0, w0) = boxes
-    long_low = h0 * LEVEL_LONG.denominator < LEVEL_LONG.numerator * w0
-    not_taller = hp * w0 * LEVEL_TALLER.denominator < LEVEL_TALLER.numerator * h0 * wp
-    return long_low and not_taller, boxes
-
-
-def _level(render: Render, image: bytes, source: str, info: dict) -> bool:
-    """Step 7: whether a pitch of the second chance or of step 6 is dropped (False when LEVEL_LONG or LEVEL_TALLER is
-    None); the photo mask of step 1 and the elevation-0 mask of step 2 again (the same bytes give the same masks; the
-    fit renders come from the cache). What it measured goes to info["level"]."""
-    if LEVEL_LONG is None or LEVEL_TALLER is None:
-        return False
-    photo = photo_mask(image)
-    white, black = render(source, FIT_WHITE), render(source, FIT_BLACK)
-    flat = coverage(tiles(white, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)],
-                    tiles(black, len(ELEVATIONS), WORK, 0)[ELEVATIONS.index(0)])[0]
-    level, boxes = level_photo(photo.mask, flat) if photo.mask is not None else (None, [])
-    info["level"] = {"level": level, "boxes": boxes}
-    return bool(level)
 
 
 def _size_masks(render: Render, source: str) -> list[np.ndarray]:
